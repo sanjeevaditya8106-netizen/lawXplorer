@@ -1,7 +1,5 @@
-__pycache__/
-*.py[cod]
-.env
-.venv/
-venv/
+.streamlit/secrets.toml
+lawxplorer_qdrant_local/
 lawxplorer_chroma_db/
-.DS_Store
+__pycache__/
+*.pyc
