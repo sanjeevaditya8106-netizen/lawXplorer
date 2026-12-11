@@ -437,7 +437,7 @@ def main():
     )
 
     use_web_grounding = st.checkbox(
-        "🌐 Include Live Google Search Grounding (requires Tier 1+ billing; falls back to Qdrant if rate-limited)",
+        "🌐 Include Live Google Search Grounding",
         value=False
     )
 
