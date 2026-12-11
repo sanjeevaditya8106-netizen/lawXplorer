@@ -10,7 +10,7 @@ from chroma_retriever import LawXplorerChromaStore
 # --- Configuration ---
 # Reads from Streamlit Secrets first, falls back to environment variable
 API_KEY = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = "gemini-3.8-flash"
 API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent"
 
 # --- Resource Caching ---
