@@ -9,9 +9,16 @@ from chroma_retriever import LawXplorerChromaStore
 
 # --- Configuration ---
 # Reads from Streamlit Secrets first, falls back to environment variable
-API_KEY = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
+API_KEY = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", "")).strip()
 MODEL_NAME = "gemini-3.8-flash"
-API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent"
+
+# Automatically select the right endpoint based on key type:
+# - Vertex AI Express Mode keys start with "AQ."
+# - Standard Google AI Studio keys start with "AIza"
+if API_KEY.startswith("AQ."):
+    API_URL = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{MODEL_NAME}:generateContent"
+else:
+    API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent"
 
 # --- Resource Caching ---
 @st.cache_resource(show_spinner="Initializing ChromaDB Vector Store...")
@@ -26,7 +33,7 @@ def load_bert():
         model = AutoModel.from_pretrained(model_name)
         model.eval()
         return tokenizer, model
-    except Exception as e:
+    except Exception:
         return None, None
 
 vector_db = load_chroma()
@@ -51,13 +58,13 @@ def extract_bert_features(snippet: str):
 
 # --- Backend Logic (Gemini API with Grounding) ---
 
-def call_gemini_api(topic, article, query, language, retrieved_cases):
+def call_gemini_api(topic, article, query, language, retrieved_cases, use_web_grounding=False):
     """
-    Calls the Gemini API with Google Search Grounding to generate cited legal analysis
+    Calls the Gemini API with optional Google Search Grounding to generate cited legal analysis
     and defense points in the requested language.
     """
     if not API_KEY:
-        st.error("Gemini API Key is missing. Please set the GEMINI_API_KEY in Streamlit Secrets or Environment Variables.")
+        st.error("Gemini API Key is missing. Please set GEMINI_API_KEY in Streamlit Secrets or Environment Variables.")
         return None, []
 
     precedent_context = "\n".join([
@@ -80,12 +87,12 @@ def call_gemini_api(topic, article, query, language, retrieved_cases):
     context = f"Topic: {topic}. Article/Section: {article if article else 'General Inquiry'}"
     user_payload = f"{context}\n\nRETRIEVED PRECEDENTS FROM CHROMADB:\n{precedent_context}\n\nLEGAL QUERY: '{query}'"
 
-    # Fixed: snake_case 'system_instruction' schema for REST v1beta compliance
     payload = {
         "contents": [{"parts": [{"text": user_payload}]}],
-        "tools": [{"google_search": {}}],
         "system_instruction": {"parts": [{"text": system_prompt}]},
     }
+    if use_web_grounding:
+        payload["tools"] = [{"google_search": {}}]
 
     max_retries = 3
     for attempt in range(max_retries):
@@ -127,66 +134,81 @@ def call_gemini_api(topic, article, query, language, retrieved_cases):
     return None, []
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def get_latest_amendments(api_key_for_cache, language="English"):
-    """Fetches the latest 5 constitutional amendments with Google Search Grounding."""
-    if not api_key_for_cache:
-        return "Amendment info unavailable (API Key missing)."
-
+def _fetch_amendments_cached(api_key_for_cache, api_url_for_cache, language="English"):
     amendment_query = (
         f"List the latest 5 significant amendments to the Indian Constitution in {language}. "
         f"For each, provide the amendment number, year, and a concise summary of its impact."
     )
-    
     payload = {
         "contents": [{"parts": [{"text": amendment_query}]}],
-        "tools": [{"google_search": {}}], 
-        "system_instruction": {"parts": [{"text": f"You are a legal summarizer. Output the list of amendments directly using a numbered list in {language}. Do not add introductory conversational fluff."}]},
+        "system_instruction": {
+            "parts": [{"text": f"You are a legal summarizer. Output the list of amendments directly using a numbered list in {language}. Do not add introductory conversational fluff."}]
+        },
     }
 
-    try:
+    for attempt in range(3):
         response = requests.post(
-            API_URL,
-            headers={'Content-Type': 'application/json'},
-            params={'key': api_key_for_cache}, 
-            json=payload,
-            timeout=25
-        )
-        if response.status_code == 429:
-            return "Rate limit exceeded when fetching amendments. Click to retry later."
-        response.raise_for_status()
-        result = response.json()
-        return result.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', 'Could not retrieve information.')
-    except Exception as e:
-        return f"Could not load updates: {e}"
-
-@st.cache_data(ttl=43200, show_spinner=False)
-def get_law_news(api_key_for_cache, language="English"):
-    """Fetches top legal news headlines in India with Google Search Grounding."""
-    if not api_key_for_cache:
-        return "Top law news unavailable (API Key missing)."
-
-    news_query = f"Summarize the top 3 most significant legal news headlines in India today in {language}."
-    
-    payload = {
-        "contents": [{"parts": [{"text": news_query}]}],
-        "tools": [{"google_search": {}}], 
-        "system_instruction": {"parts": [{"text": f"You are a legal news aggregator. Present 3 headlines as a markdown bulleted list in {language} without introductory conversational text."}]},
-    }
-
-    try:
-        response = requests.post(
-            API_URL,
+            api_url_for_cache,
             headers={'Content-Type': 'application/json'},
             params={'key': api_key_for_cache},
             json=payload,
             timeout=25
         )
         if response.status_code == 429:
-            return "Rate limit exceeded when fetching news. Click to retry later."
+            time.sleep((2 ** attempt) + 2)
+            continue
+        response.raise_for_status()
+        result = response.json()
+        return result.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', 'Could not retrieve information.')
+
+    raise RuntimeError("Rate limit exceeded (HTTP 429)")
+
+def get_latest_amendments(api_key_for_cache, language="English"):
+    """Wrapper that prevents Streamlit from caching temporary errors or 429 responses."""
+    if not api_key_for_cache:
+        return "Amendment info unavailable (API Key missing)."
+    try:
+        return _fetch_amendments_cached(api_key_for_cache, API_URL, language)
+    except Exception as e:
+        _fetch_amendments_cached.clear()
+        return f"Could not load updates: {e}"
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def _fetch_law_news_cached(api_key_for_cache, api_url_for_cache, language="English"):
+    news_query = f"Summarize the top 3 most significant legal news headlines in India today in {language}."
+    payload = {
+        "contents": [{"parts": [{"text": news_query}]}],
+        "tools": [{"google_search": {}}],
+        "system_instruction": {
+            "parts": [{"text": f"You are a legal news aggregator. Present 3 headlines as a markdown bulleted list in {language} without introductory conversational text."}]
+        },
+    }
+
+    for attempt in range(3):
+        response = requests.post(
+            api_url_for_cache,
+            headers={'Content-Type': 'application/json'},
+            params={'key': api_key_for_cache},
+            json=payload,
+            timeout=25
+        )
+        if response.status_code == 429:
+            time.sleep((2 ** attempt) + 2)
+            continue
         response.raise_for_status()
         result = response.json()
         return result.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', 'Could not retrieve top news.')
+
+    raise RuntimeError("Rate limit exceeded (HTTP 429)")
+
+def get_law_news(api_key_for_cache, language="English"):
+    """Wrapper that prevents Streamlit from caching temporary errors or 429 responses."""
+    if not api_key_for_cache:
+        return "Top law news unavailable (API Key missing)."
+    try:
+        return _fetch_law_news_cached(api_key_for_cache, API_URL, language)
     except Exception as e:
+        _fetch_law_news_cached.clear()
         return f"Could not load news: {e}"
 
 # --- Frontend/UI Logic ---
@@ -199,20 +221,20 @@ def main():
 
     # Complete 22 Scheduled Indian Languages + Major International Languages
     ALL_LANGUAGES = sorted([
-        "Assamese", "Bengali", "Bodo", "Dogri", "Gujarati", "Hindi", 
-        "Kannada", "Kashmiri", "Konkani", "Maithili", "Malayalam", 
-        "Manipuri", "Marathi", "Nepali", "Odia", "Punjabi", 
+        "Assamese", "Bengali", "Bodo", "Dogri", "Gujarati", "Hindi",
+        "Kannada", "Kashmiri", "Konkani", "Maithili", "Malayalam",
+        "Manipuri", "Marathi", "Nepali", "Odia", "Punjabi",
         "Sanskrit", "Santali", "Sindhi", "Tamil", "Telugu", "Urdu",
-        "Arabic", "English", "French", "German", "Italian", 
+        "Arabic", "English", "French", "German", "Italian",
         "Japanese", "Mandarin Chinese", "Portuguese", "Russian", "Spanish"
     ])
 
     with st.sidebar:
         st.header("⚙️ Configuration")
-        
+
         selected_language = st.selectbox(
-            "🌐 Select Output Language", 
-            ALL_LANGUAGES, 
+            "🌐 Select Output Language",
+            ALL_LANGUAGES,
             index=ALL_LANGUAGES.index("English")
         )
 
@@ -227,7 +249,7 @@ def main():
             st.info("InLegalBERT running in fallback mode")
 
         st.markdown("---")
-        
+
         # Constitutional Amendments Section (Cached)
         with st.expander("🏛️ Latest 5 Amendments", expanded=False):
             if API_KEY:
@@ -291,7 +313,7 @@ def main():
                 )
                 new_status = st.selectbox("Citator Status", ["ACTIVE PRECEDENT", "OVERRULED", "DISTINGUISHED"])
                 new_text = st.text_area("Holding / Legal Rule", placeholder="Enter operative judgment holding or constitutional principle...")
-                
+
                 submit_add = st.form_submit_button("Index into ChromaDB")
                 if submit_add:
                     if new_id and new_name and new_text:
@@ -332,21 +354,27 @@ def main():
     col1, col2 = st.columns([1, 1])
     with col1:
         topic = st.selectbox(
-            "Area of Law / Topic", 
+            "Area of Law / Topic",
             ["Fundamental Rights", "Directive Principles", "Union & State Relations", "Constitutional Amendments", "Judiciary & Courts", "Contract & Commercial Law", "Other"],
             help="Select the broad area of the inquiry."
         )
     with col2:
         article = st.text_input(
-            "Relevant Article / Section (Optional)", 
+            "Relevant Article / Section (Optional)",
             placeholder="e.g., Article 21, Section 27 Indian Contract Act",
             help="Specify an article or statutory provision."
         )
 
     query = st.text_area(
-        "Your Specific Legal Question or Compliance Scenario", 
-        height=130, 
+        "Your Specific Legal Question or Compliance Scenario",
+        height=130,
         placeholder="e.g., What are the constitutional protections against arbitrary state action under Article 21? Cite relevant landmark Supreme Court precedents."
+    )
+
+    use_web_grounding = st.checkbox(
+        "🌐 Include Live Google Search Grounding (uses extra search quota)",
+        value=False,
+        help="Enable to supplement ChromaDB precedents with live web search citations."
     )
 
     if st.button("Analyze & Synthesize Guidance", type="primary"):
@@ -385,7 +413,9 @@ def main():
         with col_right:
             st.subheader(f"⚖️ Legal Analysis ({selected_language})")
             with st.spinner(f"Synthesizing grounded analysis in {selected_language}..."):
-                response_text, sources = call_gemini_api(topic, article, query, selected_language, matched_cases)
+                response_text, sources = call_gemini_api(
+                    topic, article, query, selected_language, matched_cases, use_web_grounding=use_web_grounding
+                )
 
             if response_text:
                 if "### ---DEFENSE_SPLIT---" in response_text:
