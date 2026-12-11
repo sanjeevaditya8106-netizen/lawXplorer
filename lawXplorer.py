@@ -10,7 +10,7 @@ from chroma_retriever import LawXplorerChromaStore
 # --- Configuration ---
 # Reads from Streamlit Secrets first, falls back to environment variable
 API_KEY = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", "")).strip()
-MODEL_NAME = "gemini-3.8-flash"
+MODEL_NAME = "gemini-3.5-flash-lite"
 
 # Automatically select the right endpoint based on key type:
 # - Vertex AI Express Mode keys start with "AQ."
