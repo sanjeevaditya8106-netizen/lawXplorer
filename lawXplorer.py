@@ -313,7 +313,7 @@ def main():
             "🎯 Retrieval Similarity Threshold",
             min_value=0.10,
             max_value=0.80,
-            value=0.40,
+            value=0.25,
             step=0.05,
             help="Precedents below this cosine similarity score are filtered out to prevent irrelevant context hallucinations."
         )
@@ -437,7 +437,7 @@ def main():
     )
 
     use_web_grounding = st.checkbox(
-        "🌐 Include Live Google Search Grounding",
+        "🌐 Include Live Google Search Grounding (requires Tier 1+ billing; falls back to Qdrant if rate-limited)",
         value=False
     )
 
@@ -450,8 +450,9 @@ def main():
 
         # Step 1: Qdrant Retrieval & BERT Embeddings
         with st.spinner("Searching Qdrant and extracting InLegalBERT features..."):
+            search_query = f"{article} {query}".strip() if article else query
             matched_cases = vector_db.query_precedents(
-                query,
+                search_query,
                 n_results=3,
                 topic_filter=topic,
                 min_similarity=min_sim_threshold
@@ -507,15 +508,18 @@ def main():
                             seen_urls.add(s["uri"])
                             idx += 1
 
-                # Step 3: Live RAG & Hallucination Analysis Telemetry
+                # Step 3: Live RAG & Hallucination Analysis Telemetry (2x2 Grid)
                 rag_metrics = evaluate_rag_response(query, matched_cases, response_text, tokenizer, bert_model)
                 st.markdown("---")
                 st.markdown("#### 📊 Live RAG & Anti-Hallucination Telemetry")
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Retrieval Relevance", f"{rag_metrics['retrieval_relevance']}%")
-                m2.metric("Citator Safety", f"{rag_metrics['citator_safety']}%")
-                m3.metric("Citation Faithfulness", f"{rag_metrics['citation_faithfulness']}%")
-                m4.metric("InLegalBERT Groundedness", f"{rag_metrics['semantic_groundedness']}%")
+
+                row1_col1, row1_col2 = st.columns(2)
+                row1_col1.metric("Retrieval Relevance", f"{rag_metrics['retrieval_relevance']}%")
+                row1_col2.metric("Citator Safety", f"{rag_metrics['citator_safety']}%")
+
+                row2_col1, row2_col2 = st.columns(2)
+                row2_col1.metric("Citation Faithfulness", f"{rag_metrics['citation_faithfulness']}%")
+                row2_col2.metric("InLegalBERT Groundedness", f"{rag_metrics['semantic_groundedness']}%")
 
                 if rag_metrics["flagged_overruled"]:
                     st.warning(f"⚠️ Overruled Precedent Quarantined: {', '.join(rag_metrics['flagged_overruled'])}")
