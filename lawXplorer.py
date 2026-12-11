@@ -6,10 +6,10 @@ import pandas as pd
 import streamlit as st
 import torch
 from transformers import AutoTokenizer, AutoModel
-from chroma_retriever import LawXplorerChromaStore
+from qdrant_retriever import LawXplorerQdrantStore
+from rag_evaluator import evaluate_rag_response
 
 # --- Configuration ---
-# Supports either a single GEMINI_API_KEY or a list GEMINI_API_KEYS in Streamlit Secrets
 _single_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", "")).strip()
 _multi_keys = st.secrets.get("GEMINI_API_KEYS", [])
 API_KEYS = [k.strip() for k in _multi_keys if k and k.strip()] or ([_single_key] if _single_key else [])
@@ -30,9 +30,9 @@ def get_active_key(attempt: int = 0) -> str:
 
 
 # --- Resource Caching ---
-@st.cache_resource(show_spinner="Initializing ChromaDB Vector Store...")
-def load_chroma():
-    return LawXplorerChromaStore()
+@st.cache_resource(show_spinner="Initializing Qdrant Vector Store...")
+def load_vector_db():
+    return LawXplorerQdrantStore()
 
 
 @st.cache_resource(show_spinner="Loading InLegalBERT tokenizer & weights...")
@@ -47,7 +47,7 @@ def load_bert():
         return None, None
 
 
-vector_db = load_chroma()
+vector_db = load_vector_db()
 tokenizer, bert_model = load_bert()
 
 
@@ -69,38 +69,51 @@ def extract_bert_features(snippet: str):
     }
 
 
-# --- Backend Logic (Gemini API with Multi-Model Fallback & Grounding) ---
+# --- Backend Logic (Anti-Hallucination Grounded RAG) ---
 
 def call_gemini_api(topic, article, query, language, retrieved_cases, use_web_grounding=False):
     """
-    Calls the Gemini API with automatic model fallback (gemini-3.8-flash -> gemini-3.5-flash-lite)
-    and optional Google Search Grounding to generate cited legal analysis and defense points.
+    Calls the Gemini API with strict citation whitelisting, low temperature,
+    multi-model fallback, and optional Google Search Grounding.
     """
     if not API_KEYS:
         st.error("Gemini API Key is missing. Set GEMINI_API_KEY in Streamlit Secrets or Environment Variables.")
         return None, []
+
+    allowed_citations = [
+        f"{c['metadata']['case_name']} ({c['metadata']['citation']})"
+        for c in retrieved_cases
+    ]
+    overruled_cases = [
+        c['metadata']['case_name']
+        for c in retrieved_cases
+        if "OVERRULED" in c['metadata']['citator_status'].upper()
+    ]
 
     precedent_context = "\n".join([
         f"- Case: {c['metadata']['case_name']} ({c['metadata']['citation']})\n"
         f"  Holding: {c['text']}\n"
         f"  Citator Status: {c['metadata']['citator_status']}"
         for c in retrieved_cases
-    ])
+    ]) if retrieved_cases else "NO VERIFIED PRECEDENTS RETRIEVED ABOVE SIMILARITY THRESHOLD."
 
     system_prompt = (
-        f"You are LawXplorer, a specialized AI assistant focused on Indian Constitutional Law and legal compliance. "
-        f"MANDATORY REQUIREMENT: You MUST generate your ENTIRE output strictly in {language}. "
-        f"Base your analysis strictly on the provided ChromaDB precedents and retrieved evidence. "
+        f"You are LawXplorer, a strict anti-hallucination AI assistant focused on Indian Constitutional Law and compliance. "
+        f"MANDATORY REQUIREMENT: Generate your ENTIRE output strictly in {language}.\n"
+        f"STRICT GROUNDING & ANTI-HALLUCINATION RULES:\n"
+        f"1. ONLY cite judicial precedents from this exact retrieved whitelist: {allowed_citations if allowed_citations else 'NONE'}.\n"
+        f"2. NEVER rely on OVERRULED cases ({overruled_cases}) as valid governing law; if present, explicitly warn the user that they are overruled.\n"
+        f"3. If no precedents are retrieved or context is insufficient, state clearly in {language}: "
+        f"'Insufficient verified precedent in the knowledge base to answer definitively.' Do NOT invent or guess case citations.\n"
         f"Format your response into EXACTLY two sections separated by the invariant raw delimiter '### ---DEFENSE_SPLIT---':\n"
-        f"[Section 1]: Detailed legal analysis, statutory evaluation, and constitutional interpretation written in {language}.\n"
+        f"[Section 1]: Detailed legal analysis and statutory evaluation written in {language}.\n"
         f"### ---DEFENSE_SPLIT---\n"
-        f"[Section 2]: Actionable bulleted legal arguments, relevant constitutional articles, and case laws in {language}."
+        f"[Section 2]: Actionable bulleted legal arguments and verified case citations in {language}."
     )
 
     context = f"Topic: {topic}. Article/Section: {article if article else 'General Inquiry'}"
-    user_payload = f"{context}\n\nRETRIEVED PRECEDENTS FROM CHROMADB:\n{precedent_context}\n\nLEGAL QUERY: '{query}'"
+    user_payload = f"{context}\n\nRETRIEVED PRECEDENTS FROM VECTOR DB:\n{precedent_context}\n\nLEGAL QUERY: '{query}'"
 
-    # Attempt sequence: Primary model first, then Flash-Lite fallback on rate limits
     model_cascade = [PRIMARY_MODEL, LITE_MODEL, LITE_MODEL]
 
     for attempt, model_name in enumerate(model_cascade):
@@ -108,8 +121,11 @@ def call_gemini_api(topic, article, query, language, retrieved_cases, use_web_gr
         payload = {
             "contents": [{"parts": [{"text": user_payload}]}],
             "system_instruction": {"parts": [{"text": system_prompt}]},
+            "generationConfig": {
+                "temperature": 0.1,
+                "topP": 0.85
+            }
         }
-        # Only attach Google Search Grounding on the first attempt if explicitly enabled
         if use_web_grounding and attempt == 0:
             payload["tools"] = [{"google_search": {}}]
 
@@ -169,6 +185,7 @@ def _fetch_amendments_cached(api_key_for_cache: str, language: str = "English"):
         "system_instruction": {
             "parts": [{"text": f"You are a legal summarizer. Output the list of amendments directly using a numbered list in {language}. Do not add introductory conversational fluff."}]
         },
+        "generationConfig": {"temperature": 0.1}
     }
     headers = {
         "Content-Type": "application/json",
@@ -193,7 +210,6 @@ def _fetch_amendments_cached(api_key_for_cache: str, language: str = "English"):
 
 
 def get_latest_amendments(language: str = "English"):
-    """Wrapper that prevents Streamlit from caching temporary errors or 429 responses."""
     active_key = get_active_key(0)
     if not active_key:
         return "Amendment info unavailable (API Key missing)."
@@ -206,7 +222,6 @@ def get_latest_amendments(language: str = "English"):
 
 @st.cache_data(ttl=43200, show_spinner=False)
 def _fetch_law_news_cached(api_key_for_cache: str, language: str = "English"):
-    """Fetches live Indian legal headlines via RSS and translates/summarizes with Flash-Lite (zero search quota cost)."""
     rss_url = "https://www.livelaw.in/rss/top-stories"
     headlines = []
     try:
@@ -233,6 +248,7 @@ def _fetch_law_news_cached(api_key_for_cache: str, language: str = "English"):
         "system_instruction": {
             "parts": [{"text": f"You are a legal news aggregator. Output 3 clean markdown bullet points in {language} only."}]
         },
+        "generationConfig": {"temperature": 0.1}
     }
     headers = {
         "Content-Type": "application/json",
@@ -257,7 +273,6 @@ def _fetch_law_news_cached(api_key_for_cache: str, language: str = "English"):
 
 
 def get_law_news(language: str = "English"):
-    """Wrapper that prevents Streamlit from caching temporary errors or 429 responses."""
     active_key = get_active_key(0)
     if not active_key:
         return "Top law news unavailable (API Key missing)."
@@ -273,10 +288,9 @@ def get_law_news(language: str = "English"):
 def main():
     st.set_page_config(page_title="LawXplorer: Multilingual Legal Assistant", layout="wide")
     st.title("⚖️ LawXplorer: Multilingual Legal Intelligence")
-    st.markdown("ChromaDB Precedent Retrieval • InLegalBERT Feature Extraction • Grounded Gemini Synthesis")
+    st.markdown("Qdrant Precedent Retrieval • InLegalBERT Feature Extraction • Anti-Hallucination Grounded RAG")
     st.markdown("---")
 
-    # Complete 22 Scheduled Indian Languages + Major International Languages
     ALL_LANGUAGES = sorted([
         "Assamese", "Bengali", "Bodo", "Dogri", "Gujarati", "Hindi",
         "Kannada", "Kashmiri", "Konkani", "Maithili", "Malayalam",
@@ -295,9 +309,18 @@ def main():
             index=ALL_LANGUAGES.index("English")
         )
 
+        min_sim_threshold = st.slider(
+            "🎯 Retrieval Similarity Threshold",
+            min_value=0.10,
+            max_value=0.80,
+            value=0.40,
+            step=0.05,
+            help="Precedents below this cosine similarity score are filtered out to prevent irrelevant context hallucinations."
+        )
+
         st.markdown("---")
-        st.markdown("### 🗄️ ChromaDB Status")
-        st.success(f"Indexed Precedents: {vector_db.collection.count()}")
+        st.markdown("### 🗄️ Vector Store Status")
+        st.success(f"{vector_db.storage_mode}\n\nIndexed Precedents: **{vector_db.count()}**")
 
         st.markdown("### 🧠 Legal-BERT Status")
         if bert_model is not None:
@@ -307,23 +330,19 @@ def main():
 
         st.markdown("---")
 
-        # Constitutional Amendments Section (Cached)
         with st.expander("🏛️ Latest 5 Amendments", expanded=False):
             if API_KEYS:
                 if st.button("Fetch Amendments", key="btn_amendments"):
                     with st.spinner("Fetching constitutional updates..."):
-                        amendment_list = get_latest_amendments(language=selected_language)
-                        st.markdown(amendment_list)
+                        st.markdown(get_latest_amendments(language=selected_language))
             else:
                 st.info("API Key missing.")
 
-        # Top Legal News Section (Cached via RSS + Flash-Lite)
         with st.expander("📰 Top Legal News", expanded=False):
             if API_KEYS:
                 if st.button("Fetch Latest News", key="btn_news"):
                     with st.spinner("Fetching legal headlines..."):
-                        news_list = get_law_news(language=selected_language)
-                        st.markdown(news_list)
+                        st.markdown(get_law_news(language=selected_language))
             else:
                 st.info("API Key missing.")
 
@@ -333,28 +352,18 @@ def main():
             "It is for informational purposes only and is **not a substitute for professional legal counsel**."
         )
 
-    # --- ChromaDB Knowledge Base Manager (View, Add, Delete) ---
-    with st.expander("🗂️ Manage ChromaDB Precedents (Knowledge Base Manager)", expanded=False):
+    # --- Qdrant Knowledge Base Manager (View, Add, Delete) ---
+    with st.expander("🗂️ Manage Legal Precedents (Knowledge Base Manager)", expanded=False):
         tab_view, tab_add, tab_delete = st.tabs(["📋 View All Indexed Precedents", "➕ Add Precedent", "🗑️ Delete Precedent"])
 
         with tab_view:
-            all_records = vector_db.collection.get(include=["documents", "metadatas"])
-            if all_records and all_records.get("ids"):
-                records_data = []
-                for cid, doc, meta in zip(all_records["ids"], all_records["documents"], all_records["metadatas"]):
-                    records_data.append({
-                        "ID": cid,
-                        "Case Name": meta.get("case_name", ""),
-                        "Citation": meta.get("citation", ""),
-                        "Topic": meta.get("topic", ""),
-                        "Status": meta.get("citator_status", ""),
-                        "Holding / Summary": doc
-                    })
+            records_data = vector_db.get_all_records()
+            if records_data:
                 df_cases = pd.DataFrame(records_data)
                 st.dataframe(df_cases, use_container_width=True)
                 st.caption(f"Total Precedents in Vector DB: **{len(records_data)}**")
             else:
-                st.info("No records currently indexed in ChromaDB.")
+                st.info("No records currently indexed in Qdrant.")
 
         with tab_add:
             st.markdown("##### Insert New Landmark Case Precedent")
@@ -369,7 +378,7 @@ def main():
                 new_status = st.selectbox("Citator Status", ["ACTIVE PRECEDENT", "OVERRULED", "DISTINGUISHED"])
                 new_text = st.text_area("Holding / Legal Rule", placeholder="Enter operative judgment holding or constitutional principle...")
 
-                submit_add = st.form_submit_button("Index into ChromaDB")
+                submit_add = st.form_submit_button("Index into Vector DB")
                 if submit_add:
                     if new_id and new_name and new_text:
                         new_entry = [{
@@ -382,22 +391,24 @@ def main():
                                 "citator_status": new_status
                             }
                         }]
-                        vector_db.add_precedents(new_entry)
-                        st.success(f"Indexed precedent '{new_name}' into ChromaDB.")
+                        synced = vector_db.add_precedents(new_entry)
+                        if synced:
+                            st.success(f"Indexed '{new_name}' into Qdrant and synced to GitHub!")
+                        else:
+                            st.success(f"Indexed '{new_name}' into Qdrant (set GITHUB_TOKEN in Secrets for permanent Git sync).")
                         st.rerun()
                     else:
                         st.warning("Please provide ID, Case Name, and Holding text.")
 
         with tab_delete:
             st.markdown("##### Remove Precedent by ID")
-            current_coll_data = vector_db.collection.get()
-            existing_ids = current_coll_data["ids"] if current_coll_data else []
+            existing_ids = [r["ID"] for r in vector_db.get_all_records()]
 
             if existing_ids:
                 selected_del_id = st.selectbox("Select Case ID to remove", existing_ids)
-                if st.button("Delete Case from ChromaDB", type="secondary"):
-                    vector_db.collection.delete(ids=[selected_del_id])
-                    st.warning(f"Deleted `{selected_del_id}` from ChromaDB.")
+                if st.button("Delete Case from Vector DB", type="secondary"):
+                    vector_db.delete_precedent(selected_del_id)
+                    st.warning(f"Deleted `{selected_del_id}` from Qdrant.")
                     st.rerun()
             else:
                 st.info("No records available to delete.")
@@ -426,7 +437,7 @@ def main():
     )
 
     use_web_grounding = st.checkbox(
-        "🌐 Include Live Google Search Grounding",
+        "🌐 Include Live Google Search Grounding (requires Tier 1+ billing; falls back to Qdrant if rate-limited)",
         value=False
     )
 
@@ -437,13 +448,18 @@ def main():
 
         col_left, col_right = st.columns([1, 1])
 
-        # Step 1: ChromaDB Retrieval & BERT Embeddings
-        with st.spinner("Searching ChromaDB and extracting InLegalBERT features..."):
-            matched_cases = vector_db.query_precedents(query, n_results=3, topic_filter=topic)
+        # Step 1: Qdrant Retrieval & BERT Embeddings
+        with st.spinner("Searching Qdrant and extracting InLegalBERT features..."):
+            matched_cases = vector_db.query_precedents(
+                query,
+                n_results=3,
+                topic_filter=topic,
+                min_similarity=min_sim_threshold
+            )
             bert_features = extract_bert_features(query)
 
         with col_left:
-            st.subheader("📚 ChromaDB Retrieved Precedents")
+            st.subheader("📚 Qdrant Retrieved Precedents")
             if matched_cases:
                 for case in matched_cases:
                     status = case["metadata"]["citator_status"]
@@ -453,7 +469,7 @@ def main():
                     st.markdown(f"> {case['text']}")
                     st.markdown("---")
             else:
-                st.info("No direct precedents found for this topic/query filter in ChromaDB.")
+                st.warning(f"No precedents met the similarity threshold ({min_sim_threshold}) for topic '{topic}'. Abstention guardrail engaged.")
 
             if bert_features:
                 with st.expander("🔬 InLegalBERT Tensor Representation"):
@@ -490,6 +506,23 @@ def main():
                             st.markdown(f"{idx}. [{s['title']}]({s['uri']})")
                             seen_urls.add(s["uri"])
                             idx += 1
+
+                # Step 3: Live RAG & Hallucination Analysis Telemetry
+                rag_metrics = evaluate_rag_response(query, matched_cases, response_text, tokenizer, bert_model)
+                st.markdown("---")
+                st.markdown("#### 📊 Live RAG & Anti-Hallucination Telemetry")
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Retrieval Relevance", f"{rag_metrics['retrieval_relevance']}%")
+                m2.metric("Citator Safety", f"{rag_metrics['citator_safety']}%")
+                m3.metric("Citation Faithfulness", f"{rag_metrics['citation_faithfulness']}%")
+                m4.metric("InLegalBERT Groundedness", f"{rag_metrics['semantic_groundedness']}%")
+
+                if rag_metrics["flagged_overruled"]:
+                    st.warning(f"⚠️ Overruled Precedent Quarantined: {', '.join(rag_metrics['flagged_overruled'])}")
+                st.caption(
+                    f"Hallucination Risk Assessment: **{rag_metrics['hallucination_risk']}** | "
+                    f"Verified Citations Used: {len(rag_metrics['verified_citations'])}"
+                )
 
                 st.balloons()
 
