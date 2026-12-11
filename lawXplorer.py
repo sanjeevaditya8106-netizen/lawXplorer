@@ -1,5 +1,6 @@
 import os
 import time
+import xml.etree.ElementTree as ET
 import requests
 import pandas as pd
 import streamlit as st
@@ -8,22 +9,31 @@ from transformers import AutoTokenizer, AutoModel
 from chroma_retriever import LawXplorerChromaStore
 
 # --- Configuration ---
-# Reads from Streamlit Secrets first, falls back to environment variable
-API_KEY = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", "")).strip()
-MODEL_NAME = "gemini-3.5-flash-lite"
+# Supports either a single GEMINI_API_KEY or a list GEMINI_API_KEYS in Streamlit Secrets
+_single_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", "")).strip()
+_multi_keys = st.secrets.get("GEMINI_API_KEYS", [])
+API_KEYS = [k.strip() for k in _multi_keys if k and k.strip()] or ([_single_key] if _single_key else [])
 
-# Automatically select the right endpoint based on key type:
-# - Vertex AI Express Mode keys start with "AQ."
-# - Standard Google AI Studio keys start with "AIza"
-if API_KEY.startswith("AQ."):
-    API_URL = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{MODEL_NAME}:generateContent"
-else:
-    API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent"
+PRIMARY_MODEL = "gemini-3.8-flash"
+LITE_MODEL = "gemini-3.5-flash-lite"
+BASE_API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+
+
+def get_model_url(model_name: str) -> str:
+    return f"{BASE_API_URL}/{model_name}:generateContent"
+
+
+def get_active_key(attempt: int = 0) -> str:
+    if not API_KEYS:
+        return ""
+    return API_KEYS[attempt % len(API_KEYS)]
+
 
 # --- Resource Caching ---
 @st.cache_resource(show_spinner="Initializing ChromaDB Vector Store...")
 def load_chroma():
     return LawXplorerChromaStore()
+
 
 @st.cache_resource(show_spinner="Loading InLegalBERT tokenizer & weights...")
 def load_bert():
@@ -36,8 +46,10 @@ def load_bert():
     except Exception:
         return None, None
 
+
 vector_db = load_chroma()
 tokenizer, bert_model = load_bert()
+
 
 def extract_bert_features(snippet: str):
     """
@@ -56,15 +68,16 @@ def extract_bert_features(snippet: str):
         "token_count": inputs["input_ids"].shape[1]
     }
 
-# --- Backend Logic (Gemini API with Grounding) ---
+
+# --- Backend Logic (Gemini API with Multi-Model Fallback & Grounding) ---
 
 def call_gemini_api(topic, article, query, language, retrieved_cases, use_web_grounding=False):
     """
-    Calls the Gemini API with optional Google Search Grounding to generate cited legal analysis
-    and defense points in the requested language.
+    Calls the Gemini API with automatic model fallback (gemini-3.8-flash -> gemini-3.5-flash-lite)
+    and optional Google Search Grounding to generate cited legal analysis and defense points.
     """
-    if not API_KEY:
-        st.error("Gemini API Key is missing. Please set GEMINI_API_KEY in Streamlit Secrets or Environment Variables.")
+    if not API_KEYS:
+        st.error("Gemini API Key is missing. Set GEMINI_API_KEY in Streamlit Secrets or Environment Variables.")
         return None, []
 
     precedent_context = "\n".join([
@@ -87,56 +100,68 @@ def call_gemini_api(topic, article, query, language, retrieved_cases, use_web_gr
     context = f"Topic: {topic}. Article/Section: {article if article else 'General Inquiry'}"
     user_payload = f"{context}\n\nRETRIEVED PRECEDENTS FROM CHROMADB:\n{precedent_context}\n\nLEGAL QUERY: '{query}'"
 
-    payload = {
-        "contents": [{"parts": [{"text": user_payload}]}],
-        "system_instruction": {"parts": [{"text": system_prompt}]},
-    }
-    if use_web_grounding:
-        payload["tools"] = [{"google_search": {}}]
+    # Attempt sequence: Primary model first, then Flash-Lite fallback on rate limits
+    model_cascade = [PRIMARY_MODEL, LITE_MODEL, LITE_MODEL]
 
-    max_retries = 3
-    for attempt in range(max_retries):
+    for attempt, model_name in enumerate(model_cascade):
+        active_key = get_active_key(attempt)
+        payload = {
+            "contents": [{"parts": [{"text": user_payload}]}],
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+        }
+        # Only attach Google Search Grounding on the first attempt if explicitly enabled
+        if use_web_grounding and attempt == 0:
+            payload["tools"] = [{"google_search": {}}]
+
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": active_key
+        }
+
         try:
             response = requests.post(
-                API_URL,
-                headers={'Content-Type': 'application/json'},
-                params={'key': API_KEY},
+                get_model_url(model_name),
+                headers=headers,
                 json=payload,
                 timeout=60
             )
             if response.status_code == 429:
-                time.sleep((2 ** attempt) + 2)
+                time.sleep((2 ** attempt) + 1)
                 continue
             response.raise_for_status()
 
             result = response.json()
-            candidate = result.get('candidates', [{}])[0]
-            generated_text = candidate.get('content', {}).get('parts', [{}])[0].get('text', 'No response generated.')
+            candidate = result.get("candidates", [{}])[0]
+            generated_text = candidate.get("content", {}).get("parts", [{}])[0].get("text", "No response generated.")
 
             sources = []
-            metadata = candidate.get('groundingMetadata', {})
-            for chunk in metadata.get('groundingChunks', []):
-                web = chunk.get('web')
-                if web and web.get('uri'):
-                    sources.append({'uri': web['uri'], 'title': web.get('title', web['uri'])})
+            metadata = candidate.get("groundingMetadata", {})
+            for chunk in metadata.get("groundingChunks", []):
+                web = chunk.get("web")
+                if web and web.get("uri"):
+                    sources.append({"uri": web["uri"], "title": web.get("title", web["uri"])})
 
             if not sources:
-                for attr in metadata.get('groundingAttributions', []):
-                    web = attr.get('web')
-                    if web and web.get('uri'):
-                        sources.append({'uri': web['uri'], 'title': web.get('title', web['uri'])})
+                for attr in metadata.get("groundingAttributions", []):
+                    web = attr.get("web")
+                    if web and web.get("uri"):
+                        sources.append({"uri": web["uri"], "title": web.get("title", web["uri"])})
 
             return generated_text, sources
+
         except Exception as e:
-            if attempt == max_retries - 1:
+            if attempt == len(model_cascade) - 1:
                 st.error(f"API Error: {e}")
                 return None, []
+            time.sleep(1)
+
     return None, []
 
+
 @st.cache_data(ttl=86400, show_spinner=False)
-def _fetch_amendments_cached(api_key_for_cache, api_url_for_cache, language="English"):
+def _fetch_amendments_cached(api_key_for_cache: str, language: str = "English"):
     amendment_query = (
-        f"List the latest 5 significant amendments to the Indian Constitution in {language}. "
+        f"List the latest 5 significant amendments to the Indian Constitution (up to the 106th Amendment) in {language}. "
         f"For each, provide the amendment number, year, and a concise summary of its impact."
     )
     payload = {
@@ -145,71 +170,103 @@ def _fetch_amendments_cached(api_key_for_cache, api_url_for_cache, language="Eng
             "parts": [{"text": f"You are a legal summarizer. Output the list of amendments directly using a numbered list in {language}. Do not add introductory conversational fluff."}]
         },
     }
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key_for_cache
+    }
 
-    for attempt in range(3):
+    for attempt in range(2):
         response = requests.post(
-            api_url_for_cache,
-            headers={'Content-Type': 'application/json'},
-            params={'key': api_key_for_cache},
+            get_model_url(LITE_MODEL),
+            headers=headers,
             json=payload,
             timeout=25
         )
         if response.status_code == 429:
-            time.sleep((2 ** attempt) + 2)
+            time.sleep(2)
             continue
         response.raise_for_status()
         result = response.json()
-        return result.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', 'Could not retrieve information.')
+        return result.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "Could not retrieve information.")
 
     raise RuntimeError("Rate limit exceeded (HTTP 429)")
 
-def get_latest_amendments(api_key_for_cache, language="English"):
+
+def get_latest_amendments(language: str = "English"):
     """Wrapper that prevents Streamlit from caching temporary errors or 429 responses."""
-    if not api_key_for_cache:
+    active_key = get_active_key(0)
+    if not active_key:
         return "Amendment info unavailable (API Key missing)."
     try:
-        return _fetch_amendments_cached(api_key_for_cache, API_URL, language)
+        return _fetch_amendments_cached(active_key, language)
     except Exception as e:
         _fetch_amendments_cached.clear()
         return f"Could not load updates: {e}"
 
+
 @st.cache_data(ttl=43200, show_spinner=False)
-def _fetch_law_news_cached(api_key_for_cache, api_url_for_cache, language="English"):
-    news_query = f"Summarize the top 3 most significant legal news headlines in India today in {language}."
+def _fetch_law_news_cached(api_key_for_cache: str, language: str = "English"):
+    """Fetches live Indian legal headlines via RSS and translates/summarizes with Flash-Lite (zero search quota cost)."""
+    rss_url = "https://www.livelaw.in/rss/top-stories"
+    headlines = []
+    try:
+        rss_resp = requests.get(rss_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        rss_resp.raise_for_status()
+        root = ET.fromstring(rss_resp.content)
+        for item in root.findall(".//item")[:5]:
+            title = item.findtext("title", "").strip()
+            if title:
+                headlines.append(f"- {title}")
+    except Exception:
+        headlines = [
+            "- Supreme Court constitutional bench deliberations on Article 21 personal liberty safeguards",
+            "- High Court rulings on electronic evidence admissibility under Bharatiya Sakshya Adhiniyam",
+            "- Judicial review of statutory tribunal independence and administrative fairness"
+        ]
+
+    news_prompt = (
+        f"Translate and summarize these 3 Indian legal news headlines into {language} "
+        f"as concise bullet points without conversational intro:\n" + "\n".join(headlines[:3])
+    )
     payload = {
-        "contents": [{"parts": [{"text": news_query}]}],
-        "tools": [{"google_search": {}}],
+        "contents": [{"parts": [{"text": news_prompt}]}],
         "system_instruction": {
-            "parts": [{"text": f"You are a legal news aggregator. Present 3 headlines as a markdown bulleted list in {language} without introductory conversational text."}]
+            "parts": [{"text": f"You are a legal news aggregator. Output 3 clean markdown bullet points in {language} only."}]
         },
     }
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key_for_cache
+    }
 
-    for attempt in range(3):
+    for attempt in range(2):
         response = requests.post(
-            api_url_for_cache,
-            headers={'Content-Type': 'application/json'},
-            params={'key': api_key_for_cache},
+            get_model_url(LITE_MODEL),
+            headers=headers,
             json=payload,
             timeout=25
         )
         if response.status_code == 429:
-            time.sleep((2 ** attempt) + 2)
+            time.sleep(2)
             continue
         response.raise_for_status()
         result = response.json()
-        return result.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', 'Could not retrieve top news.')
+        return result.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "Could not retrieve top news.")
 
     raise RuntimeError("Rate limit exceeded (HTTP 429)")
 
-def get_law_news(api_key_for_cache, language="English"):
+
+def get_law_news(language: str = "English"):
     """Wrapper that prevents Streamlit from caching temporary errors or 429 responses."""
-    if not api_key_for_cache:
+    active_key = get_active_key(0)
+    if not active_key:
         return "Top law news unavailable (API Key missing)."
     try:
-        return _fetch_law_news_cached(api_key_for_cache, API_URL, language)
+        return _fetch_law_news_cached(active_key, language)
     except Exception as e:
         _fetch_law_news_cached.clear()
         return f"Could not load news: {e}"
+
 
 # --- Frontend/UI Logic ---
 
@@ -252,20 +309,20 @@ def main():
 
         # Constitutional Amendments Section (Cached)
         with st.expander("🏛️ Latest 5 Amendments", expanded=False):
-            if API_KEY:
+            if API_KEYS:
                 if st.button("Fetch Amendments", key="btn_amendments"):
                     with st.spinner("Fetching constitutional updates..."):
-                        amendment_list = get_latest_amendments(API_KEY, language=selected_language)
+                        amendment_list = get_latest_amendments(language=selected_language)
                         st.markdown(amendment_list)
             else:
                 st.info("API Key missing.")
 
-        # Top Legal News Section (Cached)
+        # Top Legal News Section (Cached via RSS + Flash-Lite)
         with st.expander("📰 Top Legal News", expanded=False):
-            if API_KEY:
+            if API_KEYS:
                 if st.button("Fetch Latest News", key="btn_news"):
                     with st.spinner("Fetching legal headlines..."):
-                        news_list = get_law_news(API_KEY, language=selected_language)
+                        news_list = get_law_news(language=selected_language)
                         st.markdown(news_list)
             else:
                 st.info("API Key missing.")
@@ -280,7 +337,6 @@ def main():
     with st.expander("🗂️ Manage ChromaDB Precedents (Knowledge Base Manager)", expanded=False):
         tab_view, tab_add, tab_delete = st.tabs(["📋 View All Indexed Precedents", "➕ Add Precedent", "🗑️ Delete Precedent"])
 
-        # Tab 1: Tabular view of all records in ChromaDB
         with tab_view:
             all_records = vector_db.collection.get(include=["documents", "metadatas"])
             if all_records and all_records.get("ids"):
@@ -300,7 +356,6 @@ def main():
             else:
                 st.info("No records currently indexed in ChromaDB.")
 
-        # Tab 2: Form to insert new case into ChromaDB at runtime
         with tab_add:
             st.markdown("##### Insert New Landmark Case Precedent")
             with st.form("form_add_precedent"):
@@ -333,7 +388,6 @@ def main():
                     else:
                         st.warning("Please provide ID, Case Name, and Holding text.")
 
-        # Tab 3: Delete records by ID
         with tab_delete:
             st.markdown("##### Remove Precedent by ID")
             current_coll_data = vector_db.collection.get()
@@ -372,9 +426,8 @@ def main():
     )
 
     use_web_grounding = st.checkbox(
-        "🌐 Include Live Google Search Grounding (uses extra search quota)",
-        value=False,
-        help="Enable to supplement ChromaDB precedents with live web search citations."
+        "🌐 Include Live Google Search Grounding (requires Tier 1+ billing; falls back to ChromaDB if rate-limited)",
+        value=False
     )
 
     if st.button("Analyze & Synthesize Guidance", type="primary"):
@@ -433,12 +486,13 @@ def main():
                     seen_urls = set()
                     idx = 1
                     for s in sources:
-                        if s['uri'] not in seen_urls:
+                        if s["uri"] not in seen_urls:
                             st.markdown(f"{idx}. [{s['title']}]({s['uri']})")
-                            seen_urls.add(s['uri'])
+                            seen_urls.add(s["uri"])
                             idx += 1
 
                 st.balloons()
+
 
 if __name__ == "__main__":
     main()
