@@ -112,8 +112,13 @@ class LawXplorerQdrantStore:
     def add_precedents(self, records: list, sync_github: bool = True) -> bool:
         if not records:
             return False
-        texts = [r["text"] for r in records]
-        vectors = self.embed_model.encode(texts, normalize_embeddings=True).tolist()
+
+        # Enrich embedded text with Case Name and Topic so short keyword queries match reliably
+        enriched_texts = [
+            f"{r['metadata'].get('case_name', '')} | {r['metadata'].get('topic', '')}: {r['text']}"
+            for r in records
+        ]
+        vectors = self.embed_model.encode(enriched_texts, normalize_embeddings=True).tolist()
 
         points = []
         for r, vec in zip(records, vectors):
@@ -217,7 +222,7 @@ class LawXplorerQdrantStore:
         except Exception:
             return False
 
-    def query_precedents(self, query: str, n_results: int = 3, topic_filter: str = None, min_similarity: float = 0.40) -> list:
+    def query_precedents(self, query: str, n_results: int = 3, topic_filter: str = None, min_similarity: float = 0.25) -> list:
         query_vec = self.embed_model.encode([query], normalize_embeddings=True).tolist()[0]
 
         query_filter = None
