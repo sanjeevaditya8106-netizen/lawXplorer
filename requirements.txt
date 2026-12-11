@@ -1,8 +1,10 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch
-transformers
-sentence-transformers
-chromadb
-streamlit
-requests
 python-dotenv
+streamlit>=1.38.0
+qdrant-client>=1.12.0
+sentence-transformers>=3.0.1
+torch>=2.2.0
+transformers>=4.41.0
+pandas>=2.2.0
+numpy>=1.26.0
+requests>=2.31.0
